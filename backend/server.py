@@ -6,8 +6,12 @@ import os
 import re
 import asyncio
 import secrets
+import hashlib
+import hmac
+import time
 import logging
 import uuid
+from collections import deque
 from pathlib import Path
 from email_validator import EmailNotValidError, validate_email
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -49,6 +53,40 @@ def require_api_key(request: Request):
 api_router = APIRouter(prefix="/api", dependencies=[Depends(require_api_key)])
 
 scheduler = AsyncIOScheduler(timezone="Europe/Amsterdam")
+
+SESSION_TTL_SECONDS = 12 * 60 * 60
+LOGIN_MAX_FAILURES = 10
+LOGIN_WINDOW_SECONDS = 60
+_login_failures = deque()
+
+# Deze velden kunnen ontvangstadressen of SMTP-gegevens bevatten ("Verzonden naar …",
+# "SMTP-fout: …") en horen dus niet in de publieke antwoorden.
+PUBLIC_RUN_FIELDS = {"_id": 0, "mail_reason": 0}
+PUBLIC_REPORT_FIELDS = {"_id": 0, "recipient": 0, "send_reason": 0}
+
+
+def _admin_password():
+    return os.environ.get("ADMIN_PASSWORD", "").strip()
+
+
+def _sign_session(expires, password):
+    # Sleutel afgeleid van het wachtwoord: wachtwoord wijzigen beëindigt alle sessies.
+    key = hashlib.sha256(b"maczoeker-sessie:" + password.encode()).digest()
+    return hmac.new(key, str(expires).encode(), hashlib.sha256).hexdigest()
+
+
+def require_admin(request: Request):
+    """Vereist een sessietoken van /api/auth/login. Zonder ADMIN_PASSWORD blijft alles dicht."""
+    password = _admin_password()
+    if not password:
+        raise HTTPException(503, "Inloggen is niet ingesteld: zet ADMIN_PASSWORD op de server.")
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    expires, _, signature = token.partition(".")
+    valid = (scheme.lower() == "bearer"
+             and secrets.compare_digest(signature.encode(), _sign_session(expires, password).encode())
+             and int(expires) > time.time())
+    if not valid:
+        raise HTTPException(401, "Log opnieuw in.")
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +281,10 @@ class CountryIn(BaseModel):
     enabled: bool = True
 
 
+class LoginRequest(BaseModel):
+    password: str = Field(max_length=255)
+
+
 class SettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     recipient_email: Optional[str] = Field(None, max_length=500)
@@ -313,12 +355,29 @@ async def health_check():
     return {"status": "healthy", "service": "maczoeker-api"}
 
 
-@api_router.get("/settings")
+@api_router.post("/auth/login")
+async def login(payload: LoginRequest):
+    password = _admin_password()
+    if not password:
+        raise HTTPException(503, "Inloggen is niet ingesteld: zet ADMIN_PASSWORD op de server.")
+    now = time.monotonic()
+    while _login_failures and now - _login_failures[0] > LOGIN_WINDOW_SECONDS:
+        _login_failures.popleft()
+    if len(_login_failures) >= LOGIN_MAX_FAILURES:
+        raise HTTPException(429, "Te veel mislukte pogingen — probeer het over een minuut opnieuw.")
+    if not secrets.compare_digest(payload.password.encode(), password.encode()):
+        _login_failures.append(now)
+        raise HTTPException(401, "Onjuist wachtwoord.")
+    expires = int(time.time()) + SESSION_TTL_SECONDS
+    return {"token": f"{expires}.{_sign_session(expires, password)}"}
+
+
+@api_router.get("/settings", dependencies=[Depends(require_admin)])
 async def read_settings():
     return await get_settings()
 
 
-@api_router.put("/settings")
+@api_router.put("/settings", dependencies=[Depends(require_admin)])
 async def update_settings(payload: SettingsUpdate):
     updates = {k: v for k, v in payload.model_dump(mode="json").items() if v is not None}
     # leeg wachtwoord = niet wijzigen (behoud bestaande)
@@ -329,7 +388,7 @@ async def update_settings(payload: SettingsUpdate):
     return await get_settings()
 
 
-@api_router.post("/email/test")
+@api_router.post("/email/test", dependencies=[Depends(require_admin)])
 async def email_test():
     settings = await get_settings_full()
     rep = await db.email_reports.find_one({}, {"_id": 0}, sort=[("created_at", -1)])
@@ -383,7 +442,7 @@ async def cancel_scan():
 
 @api_router.get("/scan/runs")
 async def list_runs():
-    runs = await db.scan_runs.find({}, {"_id": 0, "log": 0}).sort("started_at", -1).to_list(50)
+    runs = await db.scan_runs.find({}, {**PUBLIC_RUN_FIELDS, "log": 0}).sort("started_at", -1).to_list(50)
     return runs
 
 
@@ -391,17 +450,17 @@ async def list_runs():
 async def scan_current():
     """Actieve run (status=bezig) inclusief live voortgang, of meest recente run."""
     # Eerst zoeken naar een actieve scan
-    active = await db.scan_runs.find_one({"status": "bezig"}, {"_id": 0})
+    active = await db.scan_runs.find_one({"status": "bezig"}, PUBLIC_RUN_FIELDS)
     if active:
         return active
     # Geen actieve scan? Geef de meest recente run
-    run = await db.scan_runs.find_one({}, {"_id": 0}, sort=[("started_at", -1)])
+    run = await db.scan_runs.find_one({}, PUBLIC_RUN_FIELDS, sort=[("started_at", -1)])
     return run or {}
 
 
 @api_router.get("/scan/runs/{run_id}")
 async def get_run(run_id: str):
-    run = await db.scan_runs.find_one({"id": run_id}, {"_id": 0})
+    run = await db.scan_runs.find_one({"id": run_id}, PUBLIC_RUN_FIELDS)
     if not run:
         raise HTTPException(404, "Run niet gevonden")
     return run
@@ -416,11 +475,11 @@ async def latest():
     # Eerst zoeken naar de meest recente run die klaar is
     finished = await db.scan_runs.find_one(
         {"status": {"$in": ["voltooid", "mislukt", "onderbroken"]}},
-        {"_id": 0}, sort=[("started_at", -1)])
+        PUBLIC_RUN_FIELDS, sort=[("started_at", -1)])
     
     if finished:
         # Er is een voltooide run - check of er een nieuwere actieve run is
-        active = await db.scan_runs.find_one({"status": "bezig"}, {"_id": 0})
+        active = await db.scan_runs.find_one({"status": "bezig"}, PUBLIC_RUN_FIELDS)
         if active and datetime.fromisoformat(active["started_at"].replace("Z", "+00:00")) > datetime.fromisoformat(finished["started_at"].replace("Z", "+00:00")):
             # Er is een nieuwere actieve run - toon die met de resultaten van de laatste voltooide run
             listings = await db.listings.find({"run_id": finished["id"]}, {"_id": 0}).to_list(1000)
@@ -434,7 +493,7 @@ async def latest():
         return {"run": finished, "listings": listings, "stats": finished.get("stats", {})}
     
     # Geen voltooide runs - check voor actieve run
-    active = await db.scan_runs.find_one({"status": "bezig"}, {"_id": 0})
+    active = await db.scan_runs.find_one({"status": "bezig"}, PUBLIC_RUN_FIELDS)
     if active:
         return {"run": active, "listings": [], "stats": active.get("stats", {})}
     
@@ -444,13 +503,13 @@ async def latest():
 
 @api_router.get("/reports/latest")
 async def latest_report():
-    rep = await db.email_reports.find_one({}, {"_id": 0}, sort=[("created_at", -1)])
+    rep = await db.email_reports.find_one({}, PUBLIC_REPORT_FIELDS, sort=[("created_at", -1)])
     return rep or {}
 
 
 @api_router.get("/reports/{report_id}")
 async def get_report(report_id: str):
-    rep = await db.email_reports.find_one({"id": report_id}, {"_id": 0})
+    rep = await db.email_reports.find_one({"id": report_id}, PUBLIC_REPORT_FIELDS)
     if not rep:
         raise HTTPException(404, "Rapport niet gevonden")
     return rep
@@ -472,7 +531,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_origins=_cors_origins,
     allow_methods=["GET", "POST", "PUT"],
-    allow_headers=["Content-Type", "X-API-Key"],
+    allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
 
 
@@ -481,6 +540,8 @@ async def on_startup():
     if not os.environ.get("API_TOKEN", "").strip():
         logger.warning("API_TOKEN niet ingesteld — de API is zonder sleutel bereikbaar. "
                        "Draai de backend alleen op 127.0.0.1, of zet API_TOKEN in .env.")
+    if not _admin_password():
+        logger.warning("ADMIN_PASSWORD niet ingesteld — de instellingen zijn niet bereikbaar.")
     if "*" in _cors_origins:
         logger.warning("CORS_ORIGINS bevat '*' — elke website kan de API aanroepen.")
     await get_settings()

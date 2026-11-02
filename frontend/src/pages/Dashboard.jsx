@@ -14,7 +14,9 @@ import {
 } from "@/components/ui/dialog";
 import {
   getLatest, getRuns, runScan, cancelScan, getCurrentRun, getSettings, updateSettings, getLatestReport, sendTestEmail,
+  isLoggedIn, login, logout,
 } from "@/lib/api";
+import { LOGIN, LOGOUT } from "@/constants/testIds";
 
 const MARKT = {
   "Scherp geprijsd": "text-emerald-400 bg-emerald-400/10 border-emerald-400/20",
@@ -236,12 +238,109 @@ function ListingsTable({ listings }) {
   );
 }
 
-function SettingsDialog({ settings, onSaved }) {
+function LoginForm({ onLoggedIn }) {
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await login(password);
+      onLoggedIn();
+    } catch (err) {
+      toast.error(`Inloggen mislukt — ${apiError(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form onSubmit={submit} className="space-y-5 py-3">
+      <div>
+        <Label htmlFor="login-password" className="text-sm text-slate-400">Wachtwoord</Label>
+        <Input
+          id="login-password"
+          data-testid={LOGIN.passwordInput}
+          type="password"
+          autoComplete="current-password"
+          autoFocus
+          className="mt-2 bg-[#09090b] border-[#27272a] text-white text-base h-10"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+        />
+      </div>
+      <Button
+        data-testid={LOGIN.submitButton}
+        type="submit"
+        disabled={busy || !password}
+        className="rounded-full bg-slate-100 text-slate-900 hover:bg-white active:scale-95 transition-colors disabled:opacity-60 text-base h-10"
+      >
+        {busy ? "Bezig met inloggen…" : "Inloggen"}
+      </Button>
+    </form>
+  );
+}
+
+function SettingsDialog() {
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState(settings);
+  const [loggedIn, setLoggedIn] = useState(isLoggedIn);
+  const [form, setForm] = useState(null);
   const [testing, setTesting] = useState(false);
-  useEffect(() => setForm(settings), [settings]);
-  if (!form) return null;
+
+  const endSession = useCallback(() => {
+    logout();
+    setLoggedIn(false);
+    setForm(null);
+  }, []);
+
+  // Bij 401 is de sessie verlopen: terug naar het inlogscherm.
+  const showError = useCallback((prefix, e) => {
+    if (e?.response?.status === 401) endSession();
+    toast.error(`${prefix} — ${apiError(e)}`);
+  }, [endSession]);
+
+  const load = useCallback(async () => {
+    try {
+      setForm(await getSettings());
+    } catch (e) {
+      showError("Instellingen laden mislukt", e);
+      if (e?.response?.status !== 401) setOpen(false);
+    }
+  }, [showError]);
+
+  useEffect(() => {
+    if (open && loggedIn) load();
+  }, [open, loggedIn, load]);
+
+  const trigger = (
+    <DialogTrigger asChild>
+      <Button
+        data-testid="open-settings-btn"
+        variant="outline"
+        className="rounded-full border-[#27272a] bg-transparent text-slate-300 hover:bg-[#18181b] hover:text-white active:scale-95 transition-colors text-base"
+      >
+        <Gear size={18} className="mr-2" /> Instellingen
+      </Button>
+    </DialogTrigger>
+  );
+
+  if (!loggedIn || !form) {
+    return (
+      <Dialog open={open} onOpenChange={setOpen}>
+        {trigger}
+        <DialogContent className="bg-[#121214] border-[#27272a] text-slate-200 max-w-md">
+          <DialogHeader>
+            <DialogTitle className="font-display font-light text-3xl text-white">Instellingen</DialogTitle>
+            <DialogDescription className="text-base text-slate-400 mt-1">
+              {loggedIn ? "Instellingen worden geladen…" : "Log in om de instellingen te bekijken en te wijzigen."}
+            </DialogDescription>
+          </DialogHeader>
+          {!loggedIn && <LoginForm onLoggedIn={() => setLoggedIn(true)} />}
+        </DialogContent>
+      </Dialog>
+    );
+  }
 
   const toggleCountry = (code) =>
     setForm((f) => ({
@@ -268,9 +367,8 @@ function SettingsDialog({ settings, onSaved }) {
       await updateSettings(buildPayload());
       toast.success("Instellingen opgeslagen");
       setOpen(false);
-      onSaved();
     } catch (e) {
-      toast.error(`Opslaan mislukt — ${apiError(e)}`);
+      showError("Opslaan mislukt", e);
     }
   };
 
@@ -278,12 +376,12 @@ function SettingsDialog({ settings, onSaved }) {
     setTesting(true);
     try {
       await updateSettings(buildPayload());
-      onSaved();
+      load();
       const res = await sendTestEmail();
       if (res.sent) toast.success(`Testmail verstuurd — ${res.reason}`);
       else toast.error(`Niet verstuurd — ${res.reason}`);
     } catch (e) {
-      toast.error(`Test mislukt — ${apiError(e)}`);
+      showError("Test mislukt", e);
     } finally {
       setTesting(false);
     }
@@ -291,15 +389,7 @@ function SettingsDialog({ settings, onSaved }) {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger asChild>
-        <Button
-          data-testid="open-settings-btn"
-          variant="outline"
-          className="rounded-full border-[#27272a] bg-transparent text-slate-300 hover:bg-[#18181b] hover:text-white active:scale-95 transition-colors text-base"
-        >
-          <Gear size={18} className="mr-2" /> Instellingen
-        </Button>
-      </DialogTrigger>
+      {trigger}
       <DialogContent className="bg-[#121214] border-[#27272a] text-slate-200 max-w-3xl max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="font-display font-light text-3xl text-white">Instellingen</DialogTitle>
@@ -467,6 +557,14 @@ function SettingsDialog({ settings, onSaved }) {
         </div>
         <DialogFooter>
           <Button
+            data-testid={LOGOUT.button}
+            onClick={() => { endSession(); setOpen(false); }}
+            variant="outline"
+            className="sm:mr-auto rounded-full border-[#27272a] bg-transparent text-slate-300 hover:bg-[#18181b] hover:text-white active:scale-95 transition-colors text-base h-10"
+          >
+            Uitloggen
+          </Button>
+          <Button
             data-testid="save-settings-btn"
             onClick={save}
             className="rounded-full bg-slate-100 text-slate-900 hover:bg-white active:scale-95 transition-colors text-base h-10"
@@ -502,10 +600,9 @@ function EmailPreview({ report }) {
         {report?.subject ? (
           <>
             <div className="text-xs text-slate-400 border border-[#27272a] p-3 space-y-1">
-              <div><span className="text-slate-500">Aan:</span> {report.recipient}</div>
               <div><span className="text-slate-500">Onderwerp:</span> {report.subject}</div>
               <div className={report.sent ? "text-emerald-400" : "text-amber-400"}>
-                {report.sent ? "Verzonden" : "Niet verzonden"} — {report.send_reason}
+                {report.sent ? "Verzonden" : "Niet verzonden"}
               </div>
             </div>
             {/* Sandboxed iframe: rapport-HTML bevat gescrapete data en mag geen scripts
@@ -547,7 +644,7 @@ function ScanHistory({ runs }) {
               </div>
               <div className="text-sm text-slate-500 mt-0.5">
                 {r.trigger} · {r.status} · {r.stats?.available ?? 0} beschikbaar
-                {r.mail_reason ? ` · ${r.mail_sent ? "mail verzonden" : "mail niet verzonden"}` : ""}
+                {r.mail_sent != null ? ` · ${r.mail_sent ? "mail verzonden" : "mail niet verzonden"}` : ""}
               </div>
             </div>
             <span className={`text-sm font-medium ${r.status === "voltooid" ? "text-emerald-400" : r.status === "bezig" ? "text-amber-400" : "text-rose-400"}`}>
@@ -655,7 +752,6 @@ function ScanProgress({ run, onStopScan }) {
 export default function Dashboard() {
   const [data, setData] = useState({ run: null, listings: [] });
   const [runs, setRuns] = useState([]);
-  const [settings, setSettings] = useState(null);
   const [report, setReport] = useState(null);
   const [scanning, setScanning] = useState(false);
   const [progress, setProgress] = useState(null);
@@ -672,7 +768,6 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => {
-    getSettings().then(setSettings);
     refresh();
   }, [refresh]);
 
@@ -827,7 +922,7 @@ export default function Dashboard() {
           </div>
           <div className="flex items-center gap-3">
             <EmailPreview report={report} />
-            {settings && <SettingsDialog settings={settings} onSaved={() => getSettings().then(setSettings)} />}
+            <SettingsDialog />
             <Button
               data-testid="run-scan-btn"
               onClick={onScan}

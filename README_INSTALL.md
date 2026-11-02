@@ -149,6 +149,7 @@ MONGO_URL=mongodb://localhost:27017
 DB_NAME=mac_studio_zoeker
 CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
 API_TOKEN=
+ADMIN_PASSWORD=                          # <-- wachtwoord voor de instellingen in het dashboard
 
 LLM_PROVIDER=lmstudio
 LMSTUDIO_BASE_URL=http://localhost:1234/v1

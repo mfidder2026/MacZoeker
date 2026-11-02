@@ -48,7 +48,10 @@ def test_api_requires_token_when_set(client, monkeypatch):
 ])
 def test_invalid_settings_rejected(client, monkeypatch, payload):
     monkeypatch.delenv("API_TOKEN", raising=False)
-    assert client.put("/api/settings", json=payload).status_code == 422
+    monkeypatch.setenv("ADMIN_PASSWORD", "test-wachtwoord")
+    token = client.post("/api/auth/login", json={"password": "test-wachtwoord"}).json()["token"]
+    r = client.put("/api/settings", json=payload, headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 422
 
 
 def test_cors_only_allows_local_frontend(client):

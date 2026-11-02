@@ -32,6 +32,8 @@ API = f"{BASE_URL}/api"
 def s():
     session = requests.Session()
     session.headers.update({"Content-Type": "application/json"})
+    login = session.post(f"{API}/auth/login", json={"password": os.environ["ADMIN_PASSWORD"]})
+    session.headers.update({"Authorization": f"Bearer {login.json()['token']}"})
     return session
 
 
@@ -125,10 +127,10 @@ def test_latest_report(s):
     body = r.json()
     assert body.get("subject")
     assert body.get("html")
-    assert "recipient" in body
     assert isinstance(body.get("sent"), bool)
-    # send_reason is present when not sent; may be empty when sent successfully
-    assert "send_reason" in body
+    # deze velden kunnen e-mailadressen bevatten en zijn niet publiek
+    assert "recipient" not in body
+    assert "send_reason" not in body
 
 
 # --- reference prices ---

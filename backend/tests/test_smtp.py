@@ -20,6 +20,8 @@ API = f"{BASE_URL}/api"
 def s():
     sess = requests.Session()
     sess.headers.update({"Content-Type": "application/json"})
+    login = sess.post(f"{API}/auth/login", json={"password": os.environ["ADMIN_PASSWORD"]})
+    sess.headers.update({"Authorization": f"Bearer {login.json()['token']}"})
     yield sess
     # cleanup: leave smtp_host empty so scheduled scans don't attempt bad SMTP
     sess.put(f"{API}/settings", json={
