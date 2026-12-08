@@ -3,14 +3,16 @@ scrapen van productpagina's en LLM-verificatie (Claude Sonnet 4.6) van beschikba
 import os
 import re
 import json
+import base64
 import uuid
 import logging
 import asyncio
 import socket
 import ssl
 from itertools import zip_longest
-from datetime import datetime, timezone
-from urllib.parse import urlparse, parse_qs, unquote, urljoin
+from datetime import datetime, timedelta, timezone
+from urllib.parse import (urlparse, parse_qs, parse_qsl, unquote, urljoin, urlencode,
+                          urlunparse)
 
 import httpx
 from bs4 import BeautifulSoup
@@ -155,7 +157,8 @@ def browser_headers(country_code=None, ua=None):
         "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
                    "image/avif,image/webp,image/apng,*/*;q=0.8"),
         "Accept-Language": ACCEPT_LANGUAGE.get(country_code, "en-US,en;q=0.9"),
-        "Accept-Encoding": "gzip, deflate, br",
+        # Bewust geen Accept-Encoding: httpx meldt zelf alleen wat het kan uitpakken. Met een
+        # vaste "br" zonder brotli-pakket kwam de pagina als onleesbare bytes binnen.
         "Upgrade-Insecure-Requests": "1",
         "Sec-Fetch-Dest": "document",
         "Sec-Fetch-Mode": "navigate",
@@ -190,6 +193,8 @@ BLOCKED_DOMAINS = [
     "instagram.com", "pinterest.", "twitter.com", "x.com", "ofox.ai", "grokimage.ai",
     "macprices.net", "prices.apple", "tweakers.net", "gathering.tweakers",
     "bestbuy.com", "cnet.com", "theverge.com", "techradar.com", "tomsguide.com",
+    # doorstuurlinks van zoekmachines die niet naar de winkel uit te pakken zijn
+    "bing.com/", "search.yahoo.com/", "duckduckgo.com/",
 ]
 
 # Particuliere marktplaatsen (apart labelen; optioneel uitsluiten).
@@ -559,6 +564,34 @@ SYSTEM_MSG = (
 # ---------------------------------------------------------------------------
 # Zoeken (zonder API-key) — primair via ddgs met landspecifieke regio
 # ---------------------------------------------------------------------------
+def unwrap_redirect(url: str) -> str:
+    """Zoekmachines geven soms een advertentie-/doorstuurlink (bing.com/aclick?u=…,
+    duckduckgo.com/l/?uddg=…, r.search.yahoo.com/…/RU=…/) in plaats van de winkel zelf.
+    Geef de echte bestemming terug, zodat we de winkel ophalen en niet de zoekmachine."""
+    try:
+        p = urlparse(url)
+        host = p.netloc.lower()
+        q = parse_qs(p.query)
+        target = None
+        if host.endswith("bing.com") and p.path.startswith(("/aclick", "/ck/a")) and q.get("u"):
+            raw = q["u"][0]
+            raw = raw[2:] if raw.startswith("a1") else raw
+            raw += "=" * (-len(raw) % 4)
+            target = unquote(base64.urlsafe_b64decode(raw).decode("utf-8", "ignore"))
+        elif host.endswith("duckduckgo.com") and q.get("uddg"):
+            target = unquote(q["uddg"][0])
+        elif host.endswith("search.yahoo.com") and "/RU=" in p.path:
+            target = unquote(p.path.split("/RU=", 1)[1].split("/", 1)[0])
+        if target and target.startswith(("http://", "https://")):
+            t = urlparse(target)
+            keep = [(k, v) for k, v in parse_qsl(t.query, keep_blank_values=True)
+                    if not k.lower().startswith(("utm_", "msclkid", "gclid", "cmt"))]
+            return urlunparse(t._replace(query=urlencode(keep)))
+    except Exception:
+        pass
+    return url
+
+
 def _is_useful(url: str, include_marketplaces: bool):
     low = url.lower()
     if any(b in low for b in BLOCKED_DOMAINS):
@@ -570,7 +603,8 @@ def _is_useful(url: str, include_marketplaces: bool):
 
 # ddgs-backends: 'auto' zet Wikipedia altijd op één van de twee parallelle plekken (nutteloos
 # voor winkels) en mojeek gaf op Railway vooral timeouts — daarom een vaste lijst zonder die twee.
-DDGS_BACKEND = os.environ.get("DDGS_BACKEND", "google,bing,brave,yahoo,duckduckgo,mullvad_leta")
+# Alleen backends die ddgs 9 nog kent; google, bing en mullvad_leta bestaan daar niet meer.
+DDGS_BACKEND = os.environ.get("DDGS_BACKEND", "duckduckgo,yahoo,brave,startpage")
 DDGS_TIMEOUT = int(os.environ.get("DDGS_TIMEOUT", "5"))
 # Hoeveel landen tegelijk gezocht worden en hoeveel pagina's tegelijk worden opgehaald/geanalyseerd.
 SEARCH_CONCURRENCY = int(os.environ.get("SEARCH_CONCURRENCY", "4"))
@@ -644,6 +678,7 @@ async def search_urls(client, country, term, max_results, include_marketplaces):
         if not found:
             found = await ddg_html_search(client, q, max_results)
         for u in found:
+            u = unwrap_redirect(u)
             if u not in seen and _is_useful(u, include_marketplaces):
                 seen.add(u)
                 urls.append(u)
@@ -657,6 +692,7 @@ def _parse_html(html: str, base_url: str = ""):
     zodat de LLM een echte productlink kan kiezen in plaats van er een te verzinnen."""
     soup = BeautifulSoup(html, "html.parser")
     offers = _extract_structured_offers(soup)
+    embedded = _embedded_data_text(soup)
     for tag in soup(["script", "style", "noscript", "svg"]):
         tag.decompose()
     title = soup.title.string.strip() if soup.title and soup.title.string else ""
@@ -670,7 +706,61 @@ def _parse_html(html: str, base_url: str = ""):
         seen.add(href)
         links.append({"url": href, "text": re.sub(r"\s+", " ", a.get_text(" ")).strip()[:120]})
     text = re.sub(r"\s+", " ", soup.get_text(" ")).strip()
+    # Winkels die hun aanbod pas in de browser opbouwen (Next.js e.d.) hebben het wél als
+    # JSON in de pagina staan. Alleen gebruiken als de zichtbare tekst het product mist.
+    if embedded and not _MAC_STUDIO_RE.search(text):
+        text = (text[:2000] + " [PAGINADATA] " + embedded).strip()
     return {"title": title, "text": text[:MAX_PAGE_TEXT], "links": links, "offers": offers}
+
+
+_MAC_STUDIO_RE = re.compile(r"mac\s?studio", re.I)
+_SKIP_JSON_KEYS = ("image", "img", "thumb", "icon", "logo", "tracking", "token", "css",
+                   "class", "style", "html", "script", "locale", "translation")
+
+
+def _flatten_json(node, out, key="", budget=None):
+    """Zet geneste JSON om naar korte 'sleutel: waarde'-stukjes (alleen tekst en getallen)."""
+    if budget[0] <= 0:
+        return
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if not any(skip in str(k).lower() for skip in _SKIP_JSON_KEYS):
+                _flatten_json(v, out, str(k), budget)
+    elif isinstance(node, list):
+        for v in node:
+            _flatten_json(v, out, key, budget)
+    elif isinstance(node, bool) or node is None:
+        return
+    elif isinstance(node, (int, float)):
+        piece = f"{key}: {node}"
+        out.append(piece)
+        budget[0] -= len(piece)
+    elif isinstance(node, str):
+        v = node.strip()
+        if 1 < len(v) <= 300 and not v.startswith(("data:", "<")):
+            piece = f"{key}: {v}" if key else v
+            out.append(piece)
+            budget[0] -= len(piece)
+
+
+def _embedded_data_text(soup, limit=60_000):
+    """Tekst uit ingebedde JSON (<script type="application/json">, __NEXT_DATA__, __NUXT_DATA__)
+    waarin 'Mac Studio' voorkomt. Leeg als er niets bruikbaars is."""
+    parts = []
+    budget = [limit]
+    for tag in soup.find_all("script"):
+        kind = (tag.get("type") or "").lower()
+        if kind != "application/json" and tag.get("id") not in ("__NEXT_DATA__", "__NUXT_DATA__"):
+            continue
+        raw = tag.string or tag.get_text() or ""
+        if not _MAC_STUDIO_RE.search(raw):
+            continue
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        _flatten_json(data, parts, "", budget)
+    return " | ".join(parts)
 
 
 # Hoeveel zichtbare tekst we per pagina bewaren (voor prijscontrole) en naar de LLM sturen.
@@ -1508,6 +1598,7 @@ FETCH_REASONS = {
     "network": "Netwerkfout/timeout",
     "ssl": "SSL-fout (ongeldig/verlopen certificaat)",
     "http_error": "HTTP-fout van de server",
+    "skipped": "Overgeslagen: weigerde geautomatiseerd bezoek in eerdere scans",
 }
 
 _DNS_PHRASES = ("name or service not known", "nodename nor servname", "name resolution",
@@ -1534,14 +1625,17 @@ def _is_definitive_error(exc, kind) -> bool:
     return kind in ("ssl", "dns") or isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
 
 
-async def _fetch_with_extended_retries(client, url: str, country_code=None):
-    """Uitgebreide HTTP retries met verschillende headers en delays.
+RETRIES_BLOCKED = 1  # na 403 / challenge-pagina
+RETRIES_SLOW = 2     # na timeout, 429 of 503
+
+
+async def _fetch_with_extended_retries(client, url: str, country_code=None, attempts=None):
+    """Opnieuw proberen met oplopende pauzes.
 
     Geeft (status, data) terug wanneer er een definitief antwoord is, anders None."""
     domain = urlparse(url).netloc.replace("www.", "")
-    
-    # Probeer met verschillende user-agents en delays
-    for i, ua in enumerate(UA_POOL):
+
+    for i, ua in enumerate(UA_POOL[:attempts or len(UA_POOL)]):
         await asyncio.sleep(2 * (i + 1))  # Verhoogende delay
         
         try:
@@ -1647,9 +1741,13 @@ async def fetch_page(client: httpx.AsyncClient, url: str, country_code=None, bro
             logger.info(f"LEGE content ({len(data['text'] if data else 0)} chars) voor {domain}")
         break
     
-    # ---- Layer 2: Uitgebreide HTTP retries ----
-    logger.info(f"Extended HTTP retries voor {domain} (HTTP {last_status})")
-    result = await _fetch_with_extended_retries(client, url, country_code)
+    # ---- Layer 2: opnieuw proberen ----
+    # Een winkel die 403 of een challenge-pagina geeft, wil geen geautomatiseerd bezoek: nog
+    # vier pogingen met andere user-agents (20 s wachten per pagina) leverden in de praktijk
+    # niets op. Eén nette herkansing; alleen een trage of overbelaste server krijgt er twee.
+    attempts = RETRIES_BLOCKED if failure == "blocked" and last_status != 429 else RETRIES_SLOW
+    logger.info(f"{attempts} herkansing(en) voor {domain} (HTTP {last_status})")
+    result = await _fetch_with_extended_retries(client, url, country_code, attempts)
     if result:
         return result
     
@@ -2315,12 +2413,57 @@ def calculate_quality_score(listing):
     return min(100, score)
 
 
+# Een winkel die SKIP_AFTER_BLOCKS scans op rij geautomatiseerd bezoek weigert, slaan we
+# RECHECK_DAYS dagen over. Zo gaat het paginabudget naar winkels die wél te lezen zijn en
+# vallen we een winkel die ons niet wil niet elke dag opnieuw lastig.
+SKIP_AFTER_BLOCKS = int(os.environ.get("SKIP_AFTER_BLOCKS", "3"))
+RECHECK_DAYS = int(os.environ.get("RECHECK_DAYS", "7"))
+
+
+def _domain(url: str) -> str:
+    return urlparse(url).netloc.lower().replace("www.", "")
+
+
+async def load_skip_domains(db):
+    """Domeinen die we deze scan overslaan (zie SKIP_AFTER_BLOCKS)."""
+    coll = getattr(db, "domain_health", None)
+    if coll is None or SKIP_AFTER_BLOCKS <= 0:
+        return set()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=RECHECK_DAYS)).isoformat()
+    try:
+        docs = await coll.find({"blocked_streak": {"$gte": SKIP_AFTER_BLOCKS},
+                                "last_checked": {"$gte": cutoff}},
+                               {"_id": 0, "domain": 1}).to_list(2000)
+        return {d["domain"] for d in docs}
+    except Exception as e:  # nooit een scan laten mislukken op deze boekhouding
+        logger.warning(f"Overslaglijst niet te lezen: {e}")
+        return set()
+
+
+async def note_domain_result(db, domain: str, status: str):
+    """Houd per domein bij hoe vaak het achter elkaar geautomatiseerd bezoek weigerde."""
+    coll = getattr(db, "domain_health", None)
+    if coll is None or status not in ("ok", "blocked"):
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        if status == "ok":
+            await coll.update_one({"domain": domain},
+                                  {"$set": {"blocked_streak": 0, "last_checked": now}}, upsert=True)
+        else:
+            await coll.update_one({"domain": domain},
+                                  {"$inc": {"blocked_streak": 1}, "$set": {"last_checked": now}},
+                                  upsert=True)
+    except Exception as e:
+        logger.warning(f"Domeinstatus niet op te slaan voor {domain}: {e}")
+
+
 async def perform_scan(db, settings: dict, run_id: str):
     """Voert een volledige scan uit, streamt live voortgang en slaat listings op."""
     log_lines = []
     stats = {"candidates": 0, "analyzed": 0, "available": 0, "excluded": 0,
              "blocked": 0, "errors": 0, "duplicates_removed": 0, "country_mismatch": 0,
-             "irrelevant": 0, "price_unverified": 0, "blocked_urls": []}
+             "irrelevant": 0, "price_unverified": 0, "skipped": 0, "blocked_urls": []}
     reference_prices = settings.get("reference_prices", REFERENCE_PRICES)
     max_per_query = settings.get("max_results_per_query", 10)
     max_pages = settings.get("max_pages_per_run", 200)
@@ -2393,6 +2536,8 @@ async def perform_scan(db, settings: dict, run_id: str):
         per_country = list(await asyncio.gather(*(search_country(c) for c in enabled)))
 
         # round-robin interleaven zodat de cap over alle landen wordt verdeeld
+        skip_domains = await load_skip_domains(db)
+        skipped_domains = set()
         seen = set()
         uniq = []
         idx = 0
@@ -2400,10 +2545,23 @@ async def perform_scan(db, settings: dict, run_id: str):
             for b in per_country:
                 if idx < len(b):
                     u, c = b[idx]
-                    if u not in seen:
-                        seen.add(u)
-                        uniq.append((u, c))
+                    if u in seen:
+                        continue
+                    seen.add(u)
+                    dom = _domain(u)
+                    if dom in skip_domains:
+                        # telt niet mee voor het paginabudget; één regel per winkel in het rapport
+                        if dom not in skipped_domains:
+                            skipped_domains.add(dom)
+                            stats["blocked_urls"].append(
+                                {"url": u, "domain": dom, "reason": FETCH_REASONS["skipped"]})
+                        continue
+                    uniq.append((u, c))
             idx += 1
+        stats["skipped"] = len(skipped_domains)
+        if skipped_domains:
+            log(f"⏭️  {len(skipped_domains)} winkel(s) overgeslagen die eerder {SKIP_AFTER_BLOCKS}× "
+                f"geautomatiseerd bezoek weigerden (opnieuw geprobeerd na {RECHECK_DAYS} dagen).")
         uniq = uniq[:max_pages]
         stats["candidates"] = len(uniq)
         total = len(uniq)
@@ -2430,6 +2588,7 @@ async def perform_scan(db, settings: dict, run_id: str):
 
         async def _process_page(url, c, domain):
             status, page = await fetch_page(client, url, c["code"], browser)
+            await note_domain_result(db, _domain(url), status)
             if status != "ok":
                 reason = FETCH_REASONS.get(status, status)
                 stats["blocked_urls"].append({"url": url, "domain": domain, "reason": reason})

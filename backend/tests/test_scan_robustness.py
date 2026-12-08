@@ -84,13 +84,13 @@ def test_connect_timeout_is_netwerkfout_zonder_retries():
 def test_read_timeout_krijgt_wel_retries():
     (status, _), n = _fetch(_raise(httpx.ReadTimeout("read timed out")))
     assert status == "network"
-    assert n == 1 + len(scanner.UA_POOL)
+    assert n == 1 + scanner.RETRIES_SLOW
 
 
 def test_403_overal_is_anti_bot():
     (status, _), n = _fetch(lambda r: httpx.Response(403, text="Forbidden"))
     assert status == "blocked"
-    assert n == 1 + len(scanner.UA_POOL)
+    assert n == 1 + scanner.RETRIES_BLOCKED  # geen reeks pogingen met andere user-agents
 
 
 def test_challenge_pagina_is_anti_bot():
@@ -320,3 +320,162 @@ def test_annuleren_stopt_alle_lopende_paginas(monkeypatch):
     asyncio.run(run())
     assert len(gestart) == scanner.PAGE_CONCURRENCY  # semafoor houdt de rest tegen
     assert sorted(geannuleerd) == sorted(gestart)
+
+
+# ---------------------------------------------------------------------------
+# Leesbare pagina's: compressie, ingebedde data en doorstuurlinks
+# ---------------------------------------------------------------------------
+def test_headers_beloven_geen_compressie_die_we_niet_kunnen_uitpakken():
+    # httpx zet Accept-Encoding zelf, op basis van de geïnstalleerde decoders
+    assert "Accept-Encoding" not in scanner.browser_headers("NL")
+
+
+def test_brotli_pagina_wordt_uitgepakt():
+    import brotli
+
+    html = ("<html><head><title>Mac Studio kopen</title></head><body>"
+            + "Mac Studio M4 Max op voorraad. " * 20 + "</body></html>")
+
+    def handler(request):
+        assert "br" in request.headers["accept-encoding"]
+        return httpx.Response(200, content=brotli.compress(html.encode()),
+                              headers={"content-encoding": "br", "content-type": "text/html"})
+
+    (status, data), n = _fetch(handler)
+    assert status == "ok" and n == 1
+    assert data["title"] == "Mac Studio kopen"
+    assert scanner._mentions_mac_studio(data)
+
+
+def test_ingebedde_json_wordt_gebruikt_als_zichtbare_tekst_het_product_mist():
+    html = ('<html><head><title>Zoekresultaten</title></head><body><div id="app">Laden…</div>'
+            '<script id="__NEXT_DATA__" type="application/json">'
+            '{"props":{"items":[{"title":"Apple Mac Studio M2 Max 32GB","price":1899,'
+            '"imageUrl":"https://cdn.test/a.jpg","stock":"op voorraad"}]}}</script></body></html>')
+    data = scanner._parse_html(html, "https://shop.example/zoek")
+    assert scanner._mentions_mac_studio(data)
+    assert "price: 1899" in data["text"] and "op voorraad" in data["text"]
+    assert "cdn.test" not in data["text"]  # afbeeldingen en andere ruis blijven weg
+
+
+def test_ingebedde_json_blijft_weg_als_de_pagina_zelf_het_product_toont():
+    html = ('<html><body><h1>Mac Studio M4 Max</h1><p>€ 2.499 op voorraad</p>'
+            '<script type="application/json">{"naam":"Mac Studio intern","prijs":1}</script>'
+            '</body></html>')
+    data = scanner._parse_html(html, "https://shop.example/p")
+    assert "PAGINADATA" not in data["text"] and "intern" not in data["text"]
+
+
+def test_advertentielink_van_bing_wordt_de_winkel_zelf():
+    import base64
+
+    doel = "https://www.coolblue.nl/mac-studio?utm_source=bing&msclkid=abc&kleur=zilver"
+    u = base64.urlsafe_b64encode(doel.replace(":", "%3a").replace("/", "%2f").encode()).decode()
+    link = f"https://www.bing.com/aclick?ld=e8xyz&u={u.rstrip('=')}&rlid=1"
+    assert scanner.unwrap_redirect(link) == "https://www.coolblue.nl/mac-studio?kleur=zilver"
+    assert scanner.unwrap_redirect("https://www.bing.com/ck/a?u=a1" + base64.urlsafe_b64encode(
+        b"https://www.amac.nl/mac-studio").decode().rstrip("=")) == "https://www.amac.nl/mac-studio"
+
+
+def test_overige_doorstuurlinks_en_gewone_urls():
+    assert scanner.unwrap_redirect(
+        "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.amac.nl%2Fmac-studio&rut=x"
+    ) == "https://www.amac.nl/mac-studio"
+    assert scanner.unwrap_redirect(
+        "https://r.search.yahoo.com/_ylt=A/RV=2/RE=1/RO=10/RU=https%3a%2f%2fwww.amac.nl%2fmac-studio/RK=2/RS=x"
+    ) == "https://www.amac.nl/mac-studio"
+    gewoon = "https://www.amac.nl/mac-studio?utm_source=nieuwsbrief"
+    assert scanner.unwrap_redirect(gewoon) == gewoon  # winkel-URL's blijven onaangeroerd
+
+
+def test_niet_uit_te_pakken_zoekmachinelink_valt_af():
+    assert not scanner._is_useful("https://www.bing.com/aclick?ld=zonder-doel", True)
+    assert scanner._is_useful("https://www.amac.nl/mac-studio", True)
+
+
+# ---------------------------------------------------------------------------
+# Winkels die ons structureel weigeren overslaan
+# ---------------------------------------------------------------------------
+class _Cursor:
+    def __init__(self, docs):
+        self.docs = docs
+
+    async def to_list(self, n):
+        return self.docs[:n]
+
+
+class _Health:
+    """Minimale nep-collectie met de Mongo-operaties die de scanner gebruikt."""
+    def __init__(self, docs=()):
+        self.docs = {d["domain"]: dict(d) for d in docs}
+
+    def find(self, query, projection=None):
+        grens, sinds = query["blocked_streak"]["$gte"], query["last_checked"]["$gte"]
+        return _Cursor([d for d in self.docs.values()
+                        if d["blocked_streak"] >= grens and d["last_checked"] >= sinds])
+
+    async def update_one(self, flt, update, upsert=False):
+        doc = self.docs.setdefault(flt["domain"], {"domain": flt["domain"], "blocked_streak": 0})
+        doc.update(update.get("$set", {}))
+        for k, v in update.get("$inc", {}).items():
+            doc[k] = doc.get(k, 0) + v
+
+
+def _nu(dagen_geleden=0):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(days=dagen_geleden)).isoformat()
+
+
+def test_structureel_geblokkeerde_winkel_wordt_overgeslagen_zonder_budget_te_kosten(monkeypatch):
+    urls = ["https://www.dicht.test/a", "https://www.dicht.test/b", "https://open.test/"]
+    monkeypatch.setattr(scanner, "SEED_URLS", {"NL": urls})
+    opgehaald = []
+
+    async def fetch(client, url, cc, browser=None):
+        opgehaald.append(url)
+        return ("not_found", None)
+
+    settings = _scan_setup(monkeypatch, fetch, countries=(NL,))
+    db = _DB()
+    db.domain_health = _Health([
+        {"domain": "dicht.test", "blocked_streak": scanner.SKIP_AFTER_BLOCKS, "last_checked": _nu(1)}])
+    stats, log = asyncio.run(scanner.perform_scan(db, settings, "run-5"))
+
+    assert opgehaald == ["https://open.test/"]
+    assert stats["candidates"] == 1 and stats["skipped"] == 1
+    overgeslagen = [b for b in stats["blocked_urls"] if b["reason"] == scanner.FETCH_REASONS["skipped"]]
+    assert [b["domain"] for b in overgeslagen] == ["dicht.test"]  # één regel per winkel
+    assert any("overgeslagen" in regel for regel in log)
+
+
+def test_overgeslagen_winkel_krijgt_na_een_week_een_nieuwe_kans(monkeypatch):
+    monkeypatch.setattr(scanner, "SEED_URLS", {"NL": ["https://www.dicht.test/a"]})
+    opgehaald = []
+
+    async def fetch(client, url, cc, browser=None):
+        opgehaald.append(url)
+        return ("blocked", None)
+
+    settings = _scan_setup(monkeypatch, fetch, countries=(NL,))
+    db = _DB()
+    db.domain_health = _Health([
+        {"domain": "dicht.test", "blocked_streak": 5, "last_checked": _nu(scanner.RECHECK_DAYS + 1)}])
+    asyncio.run(scanner.perform_scan(db, settings, "run-6"))
+
+    assert opgehaald == ["https://www.dicht.test/a"]
+    assert db.domain_health.docs["dicht.test"]["blocked_streak"] == 6
+    assert db.domain_health.docs["dicht.test"]["last_checked"] > _nu(1)  # weer een week rust
+
+
+def test_bereikbare_winkel_reset_de_teller(monkeypatch):
+    monkeypatch.setattr(scanner, "SEED_URLS", {"NL": ["https://weer-open.test/"]})
+
+    async def fetch(client, url, cc, browser=None):
+        return ("ok", {"title": "Winkel", "text": "niets relevants " * 30, "links": [], "offers": []})
+
+    settings = _scan_setup(monkeypatch, fetch, countries=(NL,))
+    db = _DB()
+    db.domain_health = _Health([
+        {"domain": "weer-open.test", "blocked_streak": 2, "last_checked": _nu(1)}])
+    asyncio.run(scanner.perform_scan(db, settings, "run-7"))
+    assert db.domain_health.docs["weer-open.test"]["blocked_streak"] == 0
